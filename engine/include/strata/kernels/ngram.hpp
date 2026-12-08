@@ -222,8 +222,12 @@ public:
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
     bool locked() const;
+#if defined(STRATA_780M)
+    // Resident IQ4_NL only; registration lives as long as the table.
+    const uint8_t* device_iq4nl(std::string& err);
+#endif
     /// Gives a resident lock back (Mmap mode): the pages stay mapped and cached, but the OS may reclaim them again, so the RAM counts as
-    /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
+    /// available. False when not locked or retained by device registration. Used by the residency policy when the lock would leave the
     /// conversation cache no room (#4518).
     bool unlock();
     uint64_t rows() const;

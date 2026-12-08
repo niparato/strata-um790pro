@@ -2,10 +2,11 @@
 // half's norm row scale and BF16 images) must give the same bits as the two kernels it replaces, gr_write then
 // gr_norm_rs: R, rs, the BF16 image and its low half, in the BF16 and the FP16 image. Its vector (float4) path changed the
 // order of the sum of squares once, rs differed in the last bit and a few answers flipped (7 of 300 right to wrong).
-// Shapes cover the vector path (aligned, ldx = 10240 / 10304) and the scalar fallback (ldx odd), with and without the low
+// Shapes cover the vector path (aligned, ldx = D / D+64) and the scalar fallback (ldx odd), with and without the low
 // image, and T from 1 to a few thousand tokens so that a rare last-bit difference shows.
 //   gr_write_norm_parity [--bench]    exit 0 pass, 1 mismatch, 77 no GPU
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +18,8 @@
 #include <vector>
 
 namespace {
-constexpr int N = 2560, HC = 4, D = N * HC;
+constexpr auto G = strata::core::kCompiledGeometry;
+constexpr int N = G.n_embd, HC = G.hc, D = N * HC;
 
 template <class T> struct Dev {
     T* p = nullptr;

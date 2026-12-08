@@ -2,6 +2,7 @@
 // Default keeps the existing dispatch. WindowInvariant preserves that dispatch's single-token arithmetic
 // while retaining shared weight decoding where the grouped kernel gives the same result.
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/quant/trellis.hpp"
 #include "strata/quant/dot_x4_policy.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
@@ -362,6 +363,24 @@ bool kq512_ok(int type) {
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
+    if (strata::quant::trellis::known(gu_type - 100) && strata::quant::trellis::known(d_type - 100)) {
+        // The 780M fork's trellis code (types 103-108, 125-128): kernels on the GPU only. The processor's side knows the geometry, nothing here can multiply them: every expert has to live in a GPU slot.
+        if (n_embd % 128 != 0 || n_ff % 128 != 0) { err = "native experts: the trellis code needs whole chunks of 128 weights"; return false; }
+        f.gu_type = gu_type;
+        f.d_type = d_type;
+        f.gu_act = f.d_act = kTQ8_0;
+        f.n_embd = n_embd;
+        f.n_ff = n_ff;
+        f.gu_row = (size_t) (n_embd / 128) * (1 + 4 * (size_t) strata::quant::trellis::chunk_dwords(gu_type - 100));
+        f.d_row = (size_t) (n_ff / 128) * (1 + 4 * (size_t) strata::quant::trellis::chunk_dwords(d_type - 100));
+        f.up_off = f.gu_row * (size_t) n_ff;
+        f.down_off = 2 * f.up_off;
+        f.tail_off = f.down_off + f.d_row * (size_t) n_embd;
+        f.bytes = f.tail_off + 16;
+        f.act_bytes = row_size_of(kTQ8_0, n_embd);
+        f.h_bytes = row_size_of(kTQ8_0, n_ff);
+        return true;
+    }
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.

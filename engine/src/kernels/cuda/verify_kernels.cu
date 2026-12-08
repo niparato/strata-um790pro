@@ -1228,6 +1228,13 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
+void gdn_conv_commit_layers(float* history, int64_t history_stride, const float* qkv, int64_t qkv_stride,
+                            int channels, int layers, const int32_t* n_keep, void* stream) {
+    gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((channels + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
+        history, history_stride, qkv, qkv_stride, channels, n_keep);
+    check("gdn_conv_commit_layers");
+}
+
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {

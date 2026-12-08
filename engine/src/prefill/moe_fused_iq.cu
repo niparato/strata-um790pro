@@ -19,6 +19,8 @@
 // to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments come by
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
+#include "strata/kernels/experts_780m.hpp"
+#include "strata/quant/trellis.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/nvfp4_prefill_mode.hpp"
@@ -3445,6 +3447,9 @@ static bool gfx12_iq2x_default() {
 #endif
 
 bool native_supported(int gu_type, int d_type) {
+#if defined(STRATA_780M)
+    if (strata::quant::trellis::known(gu_type - 100) && strata::quant::trellis::known(d_type - 100)) return kMoeEmbd == 2560 && kMoeFF == 640;
+#endif
     static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
@@ -3718,6 +3723,19 @@ void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, 
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     g_dm16_used = false;
+#if defined(STRATA_780M)
+    if (strata::quant::trellis::known(g.gu_type - 100)) {   // the 780M fork's trellis code: kernels of its own
+        const strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(g.gu_type, g.d_type, kMoeEmbd, kMoeFF);
+        static_assert(kMaxBatch <= strata::kernels::kTrellisPromptExperts);
+        if (L.up_off != g.up_off || L.down_off != g.down_off ||
+            !strata::kernels::experts_trellis_prompt_780m(L, b.blob, b.e1 - b.e0, tables(const_cast<void*>(scratch), n_expert).off + b.e0, src, xa, ha, dm, stream)) {
+            std::fprintf(stderr, "prefill fused: the trellis experts (types %d / %d) could not run\n", g.gu_type, g.d_type);
+            std::exit(1);
+        }
+        ck(cudaGetLastError(), "experts_trellis_prompt");
+        return;
+    }
+#endif
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();

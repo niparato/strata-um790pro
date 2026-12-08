@@ -4,8 +4,16 @@
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/trellis_780m.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/dense56_780m.hpp"
+#if defined(STRATA_780M)
+#include "strata/kernels/hc_780m.hpp"
+#include "../kernels/780m/shape.hpp"
+#include "strata/quant/trellis.hpp"
+#include "strata/kernels/moe_780m.hpp"
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -15,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <set>
@@ -216,6 +225,7 @@ struct Pending {
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    std::string name = {};
 };
 }
 
@@ -336,6 +346,10 @@ void NativeDense::release() {
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     if (scratch_) cudaFree(scratch_);
+    for (void* p : weights_) strata::kernels::dense56_unpack(p);
+#if defined(STRATA_780M)
+    for (void* p : weights_) { strata::kernels::hc_780m_unpack(p); strata::kernels::moe_780m_unpack(p); }
+#endif
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
     weights_.clear();
@@ -364,10 +378,55 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
+#if defined(STRATA_780M)
+        struct HcFileEntry { std::string name; int32_t hidden, fd, fu; float base_d, base_u; uint64_t at, bytes_d, bytes_u; };
+        std::map<std::string, HcFileEntry> hc_file;
+        std::ifstream hc_input;
+        const char* hc_path = std::getenv("STRATA_780M_HC_FILE");
+        if (hc_path && *hc_path) {
+            hc_input.open(hc_path, std::ios::binary | std::ios::ate);
+            if (!hc_input) throw std::runtime_error(std::string("STRATA_780M_HC_FILE: cannot open ") + hc_path);
+            const auto end = hc_input.tellg();
+            hc_input.seekg(0);
+            char magic[8]; int32_t count = 0;
+            hc_input.read(magic, 8); hc_input.read((char*)&count, 4);
+            if (!hc_input || std::memcmp(magic, "HCTREL01", 8) || count < 0 || count > 2 * kCompiledGeometry.n_layers)
+                throw std::runtime_error("STRATA_780M_HC_FILE: invalid header or magic");
+            for (int i = 0; i < count; ++i) {
+                char name[64]; int32_t reserved; HcFileEntry e{};
+                hc_input.read(name, 64); hc_input.read((char*)&e.hidden, 4); hc_input.read((char*)&e.fd, 4); hc_input.read((char*)&e.fu, 4);
+                hc_input.read((char*)&reserved, 4); hc_input.read((char*)&e.base_d, 4); hc_input.read((char*)&e.base_u, 4);
+                hc_input.read((char*)&e.at, 8); hc_input.read((char*)&e.bytes_d, 8); hc_input.read((char*)&e.bytes_u, 8);
+                if (!hc_input || !std::memchr(name, 0, sizeof name)) throw std::runtime_error("STRATA_780M_HC_FILE: short entry or unterminated name " + std::to_string(i));
+                e.name = name;
+                const std::string prefix = "STRATA_780M_HC_FILE: " + e.name + ": ";
+                if (table.table_.find(e.name + "_down.weight") == table.table_.end() || table.table_.find(e.name + "_up.weight") == table.table_.end() ||
+                    e.name.rfind("blk.", 0) != 0 || !(e.name.ends_with(".hc_attn") || e.name.ends_with(".hc_ffn")) || !hc_file.emplace(e.name, e).second)
+                    throw std::runtime_error(prefix + "invalid or duplicate name");
+                if (e.hidden < 64 || e.hidden > kCompiledGeometry.hc_lr || e.hidden % 64 || (e.fd != 6 && e.fd != 8) || e.fu != 8 || reserved ||
+                    !std::isfinite(e.base_d) || !std::isfinite(e.base_u) || e.base_d <= 0 || e.base_u <= 0)
+                    throw std::runtime_error(prefix + "invalid or unsupported size, format, or scale");
+                namespace tr = strata::quant::trellis;
+                if (e.bytes_d != tr::matrix_bytes(kCompiledGeometry.hc_dim(), e.hidden, e.fd) || e.bytes_u != tr::matrix_bytes(e.hidden, kCompiledGeometry.hc_dim(), e.fu) ||
+                    e.at < 12u + (uint64_t)count * 112 || end < 0 || e.at > (uint64_t)end || e.bytes_d > (uint64_t)end - e.at || e.bytes_u > (uint64_t)end - e.at - e.bytes_d)
+                    throw std::runtime_error(prefix + "invalid size or short file");
+            }
+        }
+        auto hc_packed_in_file = [&](const std::string& name) {
+            for (const char* suffix : {"_down.weight", "_up.weight"}) {
+                const size_t n = std::strlen(suffix);
+                if (name.size() > n && name.ends_with(suffix)) return hc_file.count(name.substr(0, name.size() - n)) != 0;
+            }
+            return false;
+        };
+#endif
         std::vector<Pending> pending;
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
+#if defined(STRATA_780M)
+        uint64_t hc780_bytes = 0, hc780_count = 0, moe780_bytes = 0, moe780_count = 0;
+#endif
         std::vector<uint64_t> per_layer;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
@@ -462,7 +521,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     allocated += alloc_bytes(q8.size());
                     std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
                                  tensor.name.c_str());
-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr(), false, tensor.name});
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
@@ -527,7 +586,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace, tensor.name});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -553,6 +612,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     auto found = table.table_.find(tensor.name);
                     if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
                     auto& ref = found->second;
+#if defined(STRATA_780M)
+                    // The 780M HC read consumes the canonical BF16 inject rows, not Q8 inject.
+                    const char* hc780 = std::getenv("STRATA_780M_HC");
+                    int dev = 0; cudaDeviceProp prop{};
+                    if (tensor.name.ends_with("_inject.weight") && !hc_q8_inject_env() && hc780 && hc780[0] == '1' &&
+                        ref.data && !ref.quantized() && ref.bytes == (uint64_t)ref.elements * 2 &&
+                        cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                        strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1103")) continue;
+#endif
                     if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
                         err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
@@ -566,6 +634,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
                     ref.hc_q8 = p;
+#if defined(STRATA_780M)
+                    if (!hc_packed_in_file(tensor.name) && strata::kernels::hc_780m_pack(p, (int)ref.ne0, (int)ref.ne1)) { hc780_bytes += bytes; ++hc780_count; }
+#endif
                     weights_.push_back(p);
                     hc_q8_bytes += bytes;
                     allocated += alloc_bytes(bytes);
@@ -601,6 +672,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
                 }
                 ref.hc_q8 = p;
+#if defined(STRATA_780M)
+                if (!hc_packed_in_file(name) && strata::kernels::hc_780m_pack(p, (int)ref.ne0, (int)ref.ne1)) { hc780_bytes += bytes; ++hc780_count; }
+#endif
                 hc_q8_bytes += bytes;
                 allocated += alloc_bytes(bytes);
                 ++made;
@@ -609,6 +683,30 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
+#if defined(STRATA_780M)
+        if (hc_path && *hc_path) {
+            if (!hc_q8_env()) throw std::runtime_error("STRATA_780M_HC_FILE requires Q8_0 HC projections");
+            uint64_t used = 0, bytes = 0, hidden = 0;
+            for (const auto& [name, e] : hc_file) {
+                if (outside(name) || !in_range(name)) continue;
+                const auto& down = table.table_.at(name + "_down.weight");
+                const auto& up = table.table_.at(name + "_up.weight");
+                if (!down.hc_q8 || !up.hc_q8) throw std::runtime_error("STRATA_780M_HC_FILE: " + name + ": missing Q8_0 matrices");
+                std::vector<uint8_t> host((size_t)(e.bytes_d + e.bytes_u));
+                hc_input.seekg((std::streamoff)e.at);
+                hc_input.read((char*)host.data(), (std::streamsize)host.size());
+                if (!hc_input) throw std::runtime_error("STRATA_780M_HC_FILE: " + name + ": short matrix data");
+                void* p = nullptr;
+                auto status = cudaMalloc(&p, host.size());
+                if (status == cudaSuccess) { weights_.push_back(p); status = cudaMemcpy(p, host.data(), host.size(), cudaMemcpyHostToDevice); }
+                if (status != cudaSuccess) throw std::runtime_error("STRATA_780M_HC_FILE: " + name + ": device upload failed");
+                strata::kernels::HcTrellis m{p, (const uint8_t*)p + e.bytes_d, e.hidden, e.fd, e.fu, e.base_d, e.base_u};
+                if (!strata::kernels::hc_780m_trellis(down.hc_q8, up.hc_q8, m)) throw std::runtime_error("STRATA_780M_HC_FILE: " + name + ": kernel unavailable");
+                ++used; bytes += host.size(); hidden += e.hidden; allocated += alloc_bytes(host.size());
+            }
+            std::fprintf(stderr, "strata: STRATA_780M_HC_FILE: %llu half layers, %.1f MB, mean hidden %.1f\n", (unsigned long long)used, bytes / 1e6, used ? (double)hidden / used : 0.0);
+        }
+#endif
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)
@@ -634,8 +732,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         DevicePtr scratch(allocation);
         if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }        // All checks and allocations finish before publishing any reference.
         weights_.reserve(pending.size());
-        uint64_t packed_bytes = 0, inplace_bytes = 0;
-        size_t packed_count = 0, inplace_count = 0;
+        uint64_t packed_bytes = 0, inplace_bytes = 0, dense56_bytes = 0;
+        size_t packed_count = 0, inplace_count = 0, dense56_count = 0, trellis_count = 0;
+#if defined(STRATA_780M)
+        strata::kernels::trellis_prepare();   // for the routed experts too
+#endif
         for (auto& item : pending) {
             item.ref->native_data = item.data.get();
             item.ref->native_type = item.type;
@@ -655,8 +756,27 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 ++packed_count;
                 weights_.push_back(item.packed.release());
             }
+            const bool trellis = strata::kernels::trellis_dense_pack(item.name, item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1);
+            trellis_count += trellis;
+            bool moe780 = false;
+#if defined(STRATA_780M)
+            if (!trellis && !item.inplace_packed && strata::kernels::moe_780m_pack(item.data.get(), item.type, (int)item.ref->ne0, (int)item.ref->ne1)) { moe780 = true; moe780_bytes += item.bytes; ++moe780_count; }
+#endif
+            if (trellis || moe780) {
+            } else if (!item.inplace_packed && strata::kernels::dense56_pack(item.type, item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1)) {
+                dense56_bytes += item.bytes;
+                ++dense56_count;
+            }
             weights_.push_back(item.data.release());
         }
+#if defined(STRATA_780M)
+        if (hc780_count) std::fprintf(stderr, "native dense: STRATA_780M_HC=1 packed %llu Q8_0 matrices (+%.1f MiB)\n", (unsigned long long)hc780_count, hc780_bytes / 1048576.0);
+        if (moe780_count) std::fprintf(stderr, "native dense: STRATA_780M_MOE=1 packed %llu Q8_0 matrices (+%.1f MiB)\n", (unsigned long long)moe780_count, moe780_bytes / 1048576.0);
+#endif
+        if (trellis_count) std::fprintf(stderr, "native dense: STRATA_780M_TRELLIS: %zu matrices of the decode window come from %s\n", trellis_count, std::getenv("STRATA_780M_TRELLIS"));
+        if (dense56_count)
+            std::fprintf(stderr, "native dense: STRATA_780M_DENSE56=1 packed %zu Q5_K / Q6_K matrices for decode (+%.1f MiB)\n",
+                         dense56_count, dense56_bytes / 1048576.0);
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);

@@ -22,6 +22,7 @@ struct Kv {
     std::string s;
     uint64_t u = 0;
     float f = 0;
+    double d = 0;
     uint32_t elem = 4;                 ///< arrays: 4 u32 or 10 u64 (`arr`), 8 string (`sarr`)
     std::vector<uint64_t> arr;
     std::vector<std::string> sarr;
@@ -38,6 +39,8 @@ inline Kv u16(const std::string& k, uint64_t v) { Kv r = make_kv(k, 2); r.u = v;
 inline Kv i32(const std::string& k, uint64_t v) { Kv r = make_kv(k, 5); r.u = v; return r; }
 inline Kv u32(const std::string& k, uint64_t v) { Kv r = make_kv(k, 4); r.u = v; return r; }
 inline Kv f32(const std::string& k, float v) { Kv r = make_kv(k, 6); r.f = v; return r; }
+inline Kv boolean(const std::string& k, bool v) { Kv r = make_kv(k, 7); r.u = v; return r; }
+inline Kv f64(const std::string& k, double v) { Kv r = make_kv(k, 12); r.d = v; return r; }
 inline Kv u32s(const std::string& k, std::vector<uint64_t> v) { Kv r = make_kv(k, 9); r.arr = std::move(v); return r; }
 /// A u64 array.  The hash multipliers of an Engram table are ~10^14, so writing them through u32s would
 /// truncate them silently and a test built on that would be checking the wrong numbers.
@@ -98,6 +101,8 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
         else if (k.type == 2) { const uint16_t v = (uint16_t) k.u; put(&v, 2); }
         else if (k.type == 4 || k.type == 5) { const uint32_t v = (uint32_t) k.u; put(&v, 4); }
         else if (k.type == 6) put(&k.f, 4);
+        else if (k.type == 7) { const uint8_t v = (uint8_t) k.u; put(&v, 1); }
+        else if (k.type == 12) put(&k.d, 8);
         else if (k.type == 9 && k.elem == 4) {
             put32(4);
             put64(k.arr.size());

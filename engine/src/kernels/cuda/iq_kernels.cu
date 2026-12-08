@@ -5,6 +5,10 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#if defined(STRATA_780M)
+#include "strata/kernels/experts_780m.hpp"
+#include "strata/quant/trellis.hpp"
+#endif
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -5652,6 +5656,7 @@ bool iq_supported(int t) noexcept { return is_iq(t); }
 bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 14; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
+    if (quant::trellis::known(t - 100)) return (size_t) (n / 128) * (1 + 4 * (size_t) quant::trellis::chunk_dwords(t - 100));   // the 780M fork's trellis code: the mean of a row (rows lie in tiles of 32)
     switch (t) {
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
@@ -5738,6 +5743,15 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
+#if defined(STRATA_780M)
+    if (quant::trellis::known(t - 100)) {   // gate rows to the even rows, up rows to the odd ones
+        if (tail == nullptr || !trellis_to_f16(t - 100, gate, tail, (int) n_embd, (int) n_ff, dst, (int) (2 * n_embd), stream) || !trellis_to_f16(t - 100, up, tail + 1, (int) n_embd, (int) n_ff, dst + n_embd, (int) (2 * n_embd), stream)) {
+            std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1);
+        }
+        check("iq_dequant_gu_f16 (trellis)");
+        return;
+    }
+#endif
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
@@ -5804,6 +5818,9 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+#if defined(STRATA_780M)   // experts_trellis.cu
+    if (quant::trellis::known(gu_type - 100) && quant::trellis::known(d_type - 100)) return n_embd == 2560 && n_ff == 640;
+#endif
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     // a type without row bytes would make every row (and the up/down offsets) 0: refused, not run wrong
     return qg > 0 && qd > 0 && iq_row_bytes(gu_type, n_embd) > 0 && iq_row_bytes(d_type, n_ff) > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -5823,7 +5840,7 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
     // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
-    if (gu_type == 40 || d_type == 40) {
+    if (gu_type == 40 || d_type == 40 || quant::trellis::known(gu_type - 100)) {   // (the trellis code: the bases of the three matrices' scales)
         L.tail_off = L.bytes;
         L.bytes += 16;
     }
@@ -7088,6 +7105,25 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
+    if (quant::trellis::known(L.gu_type - 100)) {
+#if defined(STRATA_780M)
+        if (experts_trellis_780m(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, x_q8_1, scratch, out, stream)) { check("native_expert_grouped (trellis)"); return; }
+#endif
+        std::fprintf(stderr, "native_expert_grouped: no kernel for the expert types %d / %d in this build\n", L.gu_type, L.d_type);
+        std::exit(1);
+    }
+#if defined(STRATA_780M)
+    static const bool use_780m = [] {
+        const char* v = std::getenv("STRATA_780M_EXPERTS");
+        if (!v || v[0] != '1') return false;
+        int dev = 0;
+        cudaDeviceProp p{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+               gfx_arch_is(p.gcnArchName, "gfx1103");
+    }();
+    if (use_780m && g_exp_phase == 0 &&
+        experts_780m(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, x_q8_1, scratch, out, stream)) return;
+#endif
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
     // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.

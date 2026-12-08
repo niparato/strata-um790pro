@@ -1,4 +1,10 @@
 #include "strata/core/logit_bias.hpp"
+#if defined(STRATA_780M)
+#include "strata/kernels/zh_ban.hpp"
+#endif
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/core/train_records.hpp"
+#endif
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -162,6 +168,7 @@
 #endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/core/gpu_pause_time.hpp"
@@ -301,6 +308,16 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
             std::printf(" %d:%.6f", ord[(size_t) j], (double) row[(size_t) ord[(size_t) j]] - lse);
     }
     std::printf("\n");
+}
+
+static void drafttrace_array(std::FILE* f, const int32_t* ids, const float* probs, int n) {
+    std::fputc('[', f);
+    for (int i = 0; i < n; ++i) {
+        if (i) std::fputc(',', f);
+        if (probs) std::fprintf(f, "[%d,%.9g]", (int) ids[i], (double) probs[i]);
+        else std::fprintf(f, "%d", (int) ids[i]);
+    }
+    std::fputc(']', f);
 }
 
 namespace {
@@ -760,6 +777,8 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 struct Options {
     std::string pack = "pack/full";
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
+    std::string record_output, record_embedding;
+    int record_trace_stride = 0;
     int64_t max_new = 16;
     int64_t max_context = 4096;
     bool greedy = true;
@@ -1207,6 +1226,8 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    std::string loop_adapter;              ///< --loop-adapter FILE.safetensors (loop_adapter.hpp)
+    int loop_passes = 2;                   ///< --loop-passes N: how often its core layers run; 1 = the plain model
 };
 
 void usage() {
@@ -1216,6 +1237,8 @@ void usage() {
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
+                 "  --train-records DIR record/resume tokens.i32, assistant.u8, documents.i64 in one process (DFlash2, single GPU)\n"
+                 "  --record-trace-stride K  also draft at every K-th record anchor (diagnostic overhead)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
                  "                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,\n"
                  "                       so a caller never has to export environment variables\n"
@@ -1376,6 +1399,8 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --loop-adapter FILE  a looped Qwen3.8-Flash-Next adapter (FILE.safetensors, FILE.json beside it)\n"
+                 "  --loop-passes N      how often its core layers run (default 2, 2..8; 1 = the plain model)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -3970,6 +3995,10 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
+        else if (a == "--record-embedding") o.record_embedding = next("--record-embedding");
+        else if (a == "--record-output") o.record_output = next("--record-output");
+        else if (a == "--record-trace-stride") o.record_trace_stride = std::atoi(next("--record-trace-stride"));
+        else if (a == "--train-records") o.record_output = next("--train-records");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
             std::string e;
@@ -4315,6 +4344,8 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -5118,6 +5149,12 @@ int main(int argc, char** argv) {
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
         // the whole 8K prompt back into 4 chunks (measured: 2048 against 8192 costs ~26% of an 8K prompt on this box).
         o.prefill_chunk = o.prefill_own_keep_chunk ? o.prefill_chunk : 2048;
+    }
+    if (!o.record_output.empty()) {
+        if (have_tokens || multi_gpu || o.batch > 0 || o.prefill_chunk <= 0 || o.record_trace_stride < 0) {
+            std::fprintf(stderr, "training records require a single-card prompt path, no --tokens/--batch, and nonnegative trace stride\n"); return 2;
+        }
+        o.serve = true; // share the persistent serve-loop prompt path and drafter initialization
     }
     if (!have_tokens && o.serve) {   // plan v0.3 P8: requests bring their own tokens
         o.tokens = {248045};
@@ -6274,6 +6311,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+    }
+    if (!o.loop_adapter.empty() && o.loop_passes != 1) {   // before the session: the later passes have states of their own
+        std::string le;
+        if (!native_pack || !o.layer_split.empty() || o.batch > 0) le = "--loop-adapter needs a native pack and one request on one GPU (not --layer-split, --batch)";
+        else strata::kernels::loop_adapter_load(o.loop_adapter, o.loop_passes, g, le);
+        if (!le.empty()) {
+            std::fprintf(stderr, "strata generate: %s\n", le.c_str());
+            return 2;
+        }
+        const strata::kernels::LoopAdapter& la = strata::kernels::loop_adapter();
+        std::fprintf(stderr, "strata generate: looped: layers %d..%d run %d times (%s, %.0f MiB on the GPU)\n", la.core_start, la.core_end - 1, la.passes,
+                     o.loop_adapter.c_str(), (double) la.bytes / 1048576.0);
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
@@ -8514,6 +8563,9 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+#if defined(STRATA_780M)
+    strata::kernels::zh_load(std::getenv("STRATA_ZH_BAN"), (int)n_vocab);
+#endif
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -13750,6 +13802,63 @@ int main(int argc, char** argv) {
                                           " stage), the other stages' taps are gathered onto it").c_str() : "");
             }
         }
+        if (!o.record_output.empty()) {
+            if (!use_df2 || multi_gpu) { std::fprintf(stderr, "training records require single-card DFlash2\n"); return 2; }
+            strata::core::TrainRecords records;
+            std::string configuration;
+            for (int i = 1; i < argc; ++i) { configuration += argv[i]; configuration += '\n'; }
+            configuration += std::to_string(o.prefill_chunk);
+            if (!records.open(o.record_output, g.n_embd, df2.tap_layers(), configuration, err)) {
+                std::fprintf(stderr, "%s\n", err.c_str()); return 1;
+            }
+            int64_t longest = 0;
+            for (size_t d = 1; d < records.documents.size(); ++d) longest = std::max(longest, records.documents[d] - records.documents[d-1]);
+            if (longest > o.max_context || !kvg_ensure(longest + 64, [] { cudaDeviceSynchronize(); })) return 1;
+            std::vector<int64_t> ids;
+            df2.set_max_drafts(7);
+            sp.set_taps(df2.tap_layers(), 0, o.prefill_chunk);
+            sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                if (!records.taps(taps, rows, pos0, e)) return false;
+                if (o.record_trace_stride == 0) return true;
+                const int64_t stride = (int64_t) df2.tap_layers().size() * g.n_embd;
+                for (int64_t r = 0; r < rows; ++r) {
+                    const int64_t pos = pos0 + r, anchor = pos + 1;
+                    const float* row = taps + r * stride;
+                    if (!df2.context(row, 1, pos, e)) return false;
+                    if (anchor + 7 >= (int64_t) ids.size() || anchor % o.record_trace_stride != 0) continue;
+                    cudaMemcpy(const_cast<float*>(ver.tap_dev()), row, stride * 4, cudaMemcpyDeviceToDevice);
+                    int32_t proposed[7]; float probs[7];
+                    // Only row anchor-1 has been committed to the drafter's context here.
+                    if (!df2.draft(ver.tap_dev(), 1, pos, (int32_t) ids[(size_t) anchor], proposed, probs, e)) return false;
+                    if (!records.proposal(anchor, proposed, probs)) { e = "record trace write failed"; return false; }
+                }
+                return true;
+            };
+            sp.on_chunk = [&](const float* residual, int64_t rows, int64_t pos, std::string& e) -> bool {
+                return records.final(residual, rows, pos, wt, g, ss.block, main_cs, e);
+            };
+            std::fprintf(stderr, "training records: resume at document %zu of %zu\n", records.done, records.documents.size()-1);
+            for (; records.done + 1 < records.documents.size();) {
+                if (!records.read(ids, n_vocab, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                const auto t0 = Clock::now();
+                // The same fresh-request reset as serve resume==0: GDN/conv, QSA K/V/indexer, PLE history.
+                cudaDeviceSynchronize();
+                strata::core::session_zero(ss, g, nullptr, main_cs);
+                cudaStreamSynchronize(main_stream);
+                df2.reset();
+                if (!sp.run(ids.data(), (int64_t) ids.size(), 0, err) || !records.commit(err)) {
+                    std::fprintf(stderr, "%s\n", err.c_str()); return 1;
+                }
+                const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+                std::fprintf(stderr, "training records: document %zu positions %zu seconds %.6f tok/s %.3f\n", records.done-1, ids.size(), seconds, ids.size()/seconds);
+                std::fflush(stderr);
+            }
+            if (!o.record_embedding.empty() && !std::filesystem::exists(o.record_embedding) &&
+                !strata::core::TrainRecords::embedding(o.record_embedding, n_vocab, g.n_embd, err)) {
+                std::fprintf(stderr, "%s\n", err.c_str()); return 1;
+            }
+            return 0;
+        }
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
         // stage's share landed on the drafter's card (Verifier::gather_taps; the drafter's stream waits on the copies)
         auto df2_win_taps = [&](int rows, std::string& e) -> const float* {
@@ -14150,7 +14259,7 @@ int main(int argc, char** argv) {
                 c.rope = {(int64_t) rope_cfg.type, rope_cfg.freq_base, rope_cfg.factor, rope_cfg.freq_scale(),
                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
                           rope_cfg.beta_slow};
-                c.cvec = cvec_digest;
+                c.cvec = cvec_digest ^ strata::kernels::loop_adapter().digest;   // a session fits only the adapter and the passes that wrote it
                 c.switches = {
                     {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
                     {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
@@ -16553,6 +16662,10 @@ int main(int argc, char** argv) {
         static const bool draft_log = std::getenv("STRATA_DRAFT_LOG") != nullptr;   // one stderr line per request: drafter, tokens, rounds, ms, upkeep ms
         static const bool draft_keep_off = std::getenv("STRATA_DRAFT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DRAFT_KEEP")) == 0;   // diagnostic: do not keep the idle drafter current
         int64_t draft_req_count = 0;
+        const char* both_path = std::getenv("STRATA_DRAFT_BOTH");
+        const bool both_on = both_path != nullptr && both_path[0] != '\0';
+        std::FILE* both_file = both_on ? std::fopen(both_path, "w") : nullptr;
+        int64_t both_request = 0;
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
@@ -18969,6 +19082,7 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+            bool req_ban_zh = true;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
@@ -19021,6 +19135,7 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    else if (key == "ban_zh") req_ban_zh = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -19085,6 +19200,9 @@ int main(int argc, char** argv) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
+#if defined(STRATA_780M)
+            strata::kernels::zh_request(req_ban_zh);
+#endif
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
@@ -19116,6 +19234,13 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            if (both_on && (both_file == nullptr || !o.draft_auto || !use_mtp || !use_df2 ||
+                            req_temperature > 0 || o.batch > 0 || o.pipeline_windows >= 2 ||
+                            S != 8 || mtp.max_t() < 8 || req_prefill_only || geni || spec_cost || mtp.prob())) {
+                std::printf("ERR STRATA_DRAFT_BOTH needs a writable file, greedy text requests, --draft auto, both drafters and --spec 8 without batching or pipeline\n");
+                std::fflush(stdout);
+                continue;
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -19139,7 +19264,7 @@ int main(int argc, char** argv) {
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
                 S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
-                if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+                if (use_mtp) mtp.set_max_drafts(both_on ? 7 : S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
@@ -20572,6 +20697,7 @@ int main(int argc, char** argv) {
                         T = graph_fits(policy.fit(T));
                         if (T < 0) { e = err; return false; }
                     }
+                    if (const int cap = ver.gdn_window_cap(); cap > 0 && T > cap) T = cap;
                     for (int t = 0; t < T; ++t) {
                         win[(size_t) t] = (int32_t) cur[(size_t) (q + t)];
                         nxt[(size_t) t] = (int32_t) cur[(size_t) (q + t + 1)];
@@ -21799,6 +21925,10 @@ int main(int argc, char** argv) {
             std::array<int32_t, 16> tr_s{};
             int tr_k = 0, tr_match = 0;
             std::vector<int32_t> sbuf((size_t) S, 0);
+            const int64_t both_id = both_on ? ++both_request : 0;
+            std::vector<int32_t> both_generated;
+            double both_mtp_ms = 0, both_df2_ms = 0;
+            if (both_on) std::fprintf(both_file, "{\"type\":\"request\",\"request\":%lld,\"prompt_tokens\":%lld}\n", (long long) both_id, (long long) n);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
             if (sfx_on) {
                 sfx.reset();
@@ -22771,12 +22901,16 @@ int main(int argc, char** argv) {
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
+            bool df2_launched = false;
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
-                const float* tp = df2_win_taps(a_ + 1, err);
-                if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                const float* tp = df2_launched ? nullptr : df2_win_taps(a_ + 1, err);
+                const bool ok = df2_launched ? df2.draft_finish(dd, pp, err)
+                                             : tp != nullptr && df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err);
+                df2_launched = false;
+                if (!ok) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
@@ -22808,6 +22942,9 @@ int main(int argc, char** argv) {
                 int sfx_match = 0;
                 bool dfr_lookup = false;
                 int dfr_T = 0, dfr_match = 0;
+                int chain_n = 0, cm = 0;
+                bool win_forced = false;
+                if (!both_on) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
                     df2_deferred = false;
@@ -22904,7 +23041,6 @@ int main(int argc, char** argv) {
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
-                int chain_n = 0, cm = 0;
                 if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
@@ -22926,10 +23062,14 @@ int main(int argc, char** argv) {
                 // a learning stretch times the window sizes the round's own rule does not reach: the MTP / drafter window of a round with no lookup and no
                 // chain is run at another size (the rows past the real drafts are whatever the drafts array holds: valid ids that the verifier rejects);
                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
-                bool win_forced = false;
                 if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
+                }
+                }
+                if (const int cap = ver.gdn_window_cap(); cap > 0) {
+                    if (T > cap) { T = cap; chain_n = 0; }
+                    else if (T + chain_n > cap) chain_n = cap - T;
                 }
                 const int T_mtp = T;
                 T += chain_n;
@@ -23192,6 +23332,7 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                if (both_on && cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR draft trace: window sync failed\n"); return 1; }
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
@@ -23200,6 +23341,24 @@ int main(int argc, char** argv) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
+#if defined(STRATA_780M) && defined(STRATA_HAVE_DFLASH2)
+                static const bool early_df2 = [] { const char* v = std::getenv("STRATA_780M_EARLY_DRAFT"); return v && v[0] == '1'; }();
+                if (early_df2 && draft_on && use_df2 && req_df2 && !both_on && !merged && !hold_on &&
+                    n_stages == 1 && ver.tap_dev() != nullptr &&
+                    (df2_skip_min <= 0 || o.suffix_draft <= 0) && ver.nonfinite_row() < 0 &&
+                    produced_n + a + 1 < max_new &&
+                    std::none_of(outv.begin(), outv.begin() + a + 1, [&](int32_t y) {
+                        return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                    })) {
+                    // Completed taps are immutable until the next window; commit touches only session state.
+                    df2.note_rows(window.data(), a + 1, p);
+                    if (!df2.draft_launch(ver.tap_dev(), a + 1, p, outv[(size_t) a], err)) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::printf("ERR %s\n", err.c_str()); return 1;
+                    }
+                    df2_launched = true;
+                }
+#endif
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
@@ -23224,9 +23383,9 @@ int main(int argc, char** argv) {
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2) df2.note_rows(window.data(), a + 1, p);
+                if (use_df2 && !df2_launched) df2.note_rows(window.data(), a + 1, p);
                 // --draft auto: the drafter this request does not use keeps up with the commit (its context / its K/V), so a later request can use it
-                if (use_df2 && o.draft_auto && !merged && !draft_keep_off) {
+                if (use_df2 && o.draft_auto && !merged && !draft_keep_off && !both_on) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
@@ -23250,6 +23409,7 @@ int main(int argc, char** argv) {
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
+                    if (both_on) both_generated.push_back(outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
@@ -23270,15 +23430,46 @@ int main(int argc, char** argv) {
                 // The request ends here, so no draft follows and the window's committed rows would never reach the drafter's ring or its log: every turn would
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
-                if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
+                if (!both_on && df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                bool drafted = true;
+                if (both_on) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    int32_t md[7] = {}, dd[7] = {};
+                    float mp[7] = {}, dp[7] = {};
+                    int made = 0;
+                    if (cudaDeviceSynchronize() != cudaSuccess) { err = "draft trace: window sync failed"; drafted = false; }
+                    auto bt = Clock::now();
+                    if (drafted) drafted = mtp.draft_long(T, outv.data(), p, a, md, err, mp, 0.0f, &made);
+                    both_mtp_ms += std::chrono::duration<double, std::milli>(Clock::now() - bt).count();
+                    bt = Clock::now();
+                    const float* taps = drafted ? df2_win_taps(a + 1, err) : nullptr;
+                    if (drafted) drafted = taps && df2.draft(taps, a + 1, p, outv[(size_t) a], dd, dp, err);
+                    both_df2_ms += std::chrono::duration<double, std::milli>(Clock::now() - bt).count();
+                    if (drafted && made != 7) { err = "draft trace: MTP did not make seven drafts"; drafted = false; }
+                    if (drafted) {
+                        std::fprintf(both_file, "{\"type\":\"round\",\"request\":%lld,\"position\":%lld,\"accepted\":%d,\"chosen\":%d,\"mtp\":", (long long) both_id, (long long) p, (int) window[0], (int) outv[0]);
+                        drafttrace_array(both_file, md, mp, made);
+                        std::fputs(",\"df2\":", both_file); drafttrace_array(both_file, dd, dp, 7);
+                        if (sfx_on) {
+                            const int k = sfx.propose(7, sbuf.data());
+                            std::fprintf(both_file, ",\"lookup_match\":%d,\"lookup\":", sfx.last_match());
+                            drafttrace_array(both_file, sbuf.data(), nullptr, k);
+                        }
+                        std::fputs("}\n", both_file);
+                    }
+#else
+                    err = "draft trace: DFlash2 not built"; drafted = false;
+#endif
+                } else {
+                    drafted = !draft_on || eos || produced_n >= cap_now() ||
+                              (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                                                                nullptr, gated_proposal ? &generation : nullptr));
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -23362,6 +23553,13 @@ int main(int argc, char** argv) {
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+            if (both_on) {
+                const double count = (double) both_generated.size();
+                std::fprintf(both_file, "{\"type\":\"end\",\"request\":%lld,\"generated\":", (long long) both_id);
+                drafttrace_array(both_file, both_generated.data(), nullptr, (int) both_generated.size());
+                std::fprintf(both_file, ",\"window_ms\":%.9g,\"mtp_ms\":%.9g,\"df2_ms\":%.9g}\n", count ? dt_run / count : 0.0, count ? both_mtp_ms / count : 0.0, count ? both_df2_ms / count : 0.0);
+                std::fflush(both_file);
+            }
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
                 DraftBandit& b = bandit[bandit_key];
@@ -25218,6 +25416,10 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
                     chain_n = policy.chain(T, p_mtp, chain_n, cm);
                 }
+            }
+            if (const int cap = ver.gdn_window_cap(); cap > 0) {
+                if (T > cap) { T = cap; chain_n = 0; }
+                else if (T + chain_n > cap) chain_n = cap - T;
             }
             const int T_mtp = T;
             T += chain_n;

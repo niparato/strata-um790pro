@@ -73,6 +73,14 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        if (const strata::MetaValue* mtp = meta.get(p + "nextn_predict_layers")) {
+            if (!mtp->is_num() || mtp->type == strata::MetaType::F32 || mtp->type == strata::MetaType::F64 ||
+                mtp->type == strata::MetaType::BOOL || (int64_t) mtp->u < 0 || mtp->u >= (uint64_t) block_count) {
+                err = "invalid nextn_predict_layers";
+                return false;
+            }
+            block_count -= (int64_t) mtp->u;
+        }
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);

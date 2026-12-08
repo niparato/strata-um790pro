@@ -9,6 +9,9 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#if defined(STRATA_780M)
+#include "strata/kernels/hc_780m.hpp"
+#endif
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -4280,6 +4283,10 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     for (int t = 0; t < n_tok; ++t) q8 = q8 && a[t].q8_mixed != nullptr;
     if (!q8)
         for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
+#if defined(STRATA_780M)
+    bool q8_780m = false;
+    if (hc_780m_read(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, q8_780m)) return q8_780m;
+#endif
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;

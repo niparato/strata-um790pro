@@ -1,237 +1,153 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+<div align="center">
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+# strata-um790pro
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+### Strata を Radeon 780M のミニ PC 向けに作り込んだ LLM 推論エンジン
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+[![HIP](https://img.shields.io/badge/HIP-ROCm%2010.1-ED1C24?style=flat&logo=amd&logoColor=white)](um790pro/build.sh)
+[![GPU](https://img.shields.io/badge/GPU-Radeon%20780M%20%28gfx1103%29-ED1C24?style=flat&logo=amd&logoColor=white)](#動かす機械)
+[![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat)](LICENSE)
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+**Qwen4-35B-A3B を、公開の 4 ビット版より小さいずれのまま、平均 1.35 倍の速さで動かす**
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+[English](README_en.md)
 
-## Models
+---
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+</div>
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+## 概要
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+[Strata](https://github.com/Niko1221/Strata) (MIT) のフォークです。MINISFORUM UM790 Pro (Ryzen 9 7940HS、内蔵 GPU Radeon 780M、メモリ 64 GB) で Qwen4-35B-A3B を動かすために、次の 2 つを変えました。
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+- 780M 専用の計算の部品 (HIP)
+- 重みの詰め方。生成の 1 回ごとに必ず読む行列を削り、ときどきしか読まない専門家にビットを回す
 
-</details>
+重みのファイルは配っていません。公式のファイルを版を決めて取り寄せ、このリポジトリの台本で作ります。作り直したファイルは、測った時のファイルと sha256 まで同じになります。
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+このブランチ (`um790pro`) は、本家の `781d7d55a` (2026-12-03) に変更を 1 つ載せた物です。`main` は本家のままです。本家のアプリやインストーラーの使い方は、[本家の README](https://github.com/Niko1221/Strata#readme) を見てください。
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
+## 測った結果
 
-The number in the name is the RAM the pack is made for.
+| | 公開の UD-Q4_K_XL | このリポジトリ |
+|---|---:|---:|
+| Q8_0 からのずれ (KL、3,120 か所) | 0.0480 | **0.0467** |
+| 生成の速さ (5 種の平均) | 33.5 tok/s | **45.2 tok/s** |
+| 日本語 | 30.3 tok/s | 43.5 tok/s |
+| 英語 | 33.1 tok/s | 43.9 tok/s |
+| コード | 35.8 tok/s | 47.3 tok/s |
+| JSON | 35.8 tok/s | 48.1 tok/s |
+| 書き直し | 32.4 tok/s | 43.2 tok/s |
 
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+- 速さ: 256 トークンの生成を両方 5 回ずつ交互に流した中央値です。MTP の下書きは 3 つまで (確率 0.3 以上)、下書きの語彙 (32k) は両方とも同じ物を使いました。
+- KL: 12 本の質問に Q8_0 が答えた文の 3,120 か所で、Q8_0 の出力の分布と比べた平均です。
+- 下書きありとなしで、貪欲に選んだ出力は 5 題とも同じでした。
+- このリポジトリの数は、台本で作り直したファイルで 2026-12-09 に測った値です。UD-Q4_K_XL の KL は、同じ物差しで 2026-12-08 に測りました。
 
-</details>
+## 特徴
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
+| 変えた所 | 中身 |
+|---|---|
+| 専門家 | 下書きを含めて 3 トークンを 1 度に確かめる時、256 個のうち読まれるのは平均約 15 個 (6%)。40 層全部を、実際の入力の相関を使う GPTQ で Q5_K と Q6_K に上げた |
+| 必ず読む行列 | 密な行列 80 個を Q5_K、attn_gate 30 個を Q4_K、共有の専門家を GPTQ で 5 ビットにした。1 度の確かめで読む量が 551 MB 減る |
+| 埋め込み | 1 度の確かめで約 8 KB しか読まないので、Q8_0 に戻した |
+| 780M 専用の部品 | 密な行列 (Q4_K〜Q6_K をまとめて計算)、ハイパーコネクション、振り分けと共有の専門家、GDN の層、出力層 (粗い表で候補を絞り、上位だけ 8 ビットで計算し直す) |
+| 下書き | 公式の MTP の層。下書きの語彙を、日本語とコードによく出る 32,768 個に絞る |
+| 簡体字を出さない (任意) | 日本語では使わない字を含むトークンを選ばせない |
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+## 処理フロー
 
-[Model guide and compatibility](docs/QWEN36.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Sizes and setup](docs/MODELS.md#ornith-15-35b-a3b).
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.25-windows-x64-setup.exe` · `Strata-0.2.25-linux-x86_64.AppImage` · `Strata-0.2.25-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```mermaid
+flowchart LR
+  A[公式のファイル<br>版と sha256 を固定] --> B[土台の pack]
+  A --> C[較正の文章を選ぶ]
+  B --> D[専門家の入力と<br>密な行列の相関を記録]
+  C --> D
+  D --> E[GPTQ で<br>専門家と密な行列を詰める]
+  A --> F[出力層・MTP・<br>簡体字の表]
+  E --> G[できた重み]
+  F --> G
+  G --> H[生成・API サーバー]
+  G --> I[KL と速さの確かめ]
 ```
 
-**Windows PowerShell**
+## 動かす機械
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+- Radeon 780M (gfx1103)、メモリ 64 GB (GPU と共用)。測った機械は MINISFORUM UM790 Pro (Ryzen 9 7940HS、DDR5-5600、Arch Linux)
+- ROCm 10.1 (clang・CMake・Ninja)、Python 3.12 と NumPy (OpenBLAS)、g++ と OpenMP (AVX2・FMA)
+- 取り寄せに curl と `hf` (Hugging Face の CLI)。較正の文章を選ぶ段だけ pyarrow・jinja2・regex
+- ディスク: 取り寄せる物が約 100 GB。作る途中のファイルを全部残すと、さらに約 180 GB
+
+ほかの GPU とモデルでは確かめていません。
+
+## インストール
+
+```bash
+git clone -b um790pro https://github.com/niparato/strata-um790pro.git
+cd strata-um790pro
+bash um790pro/build.sh
 ```
 
-On Windows, open a new terminal afterwards. Then:
+組み立てるのは、gfx1103 と Qwen4-35B-A3B の形 (`q4_lite`) のエンジンと、GPU の試験 5 つです。
 
-```sh
-strata launch
+## 使い方
+
+### 1. 取り寄せる
+
+```bash
+bash um790pro/recipe/download.sh DOWNLOADS
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+取り寄せるのは、unsloth/Qwen4-35B-A3B-GGUF (版 `85a5118`) の UD-Q4_K_XL・Q8_0・MTP、Qwen/Qwen4-35B-A3B (版 `c93e56b`) の語彙と出力層、較正の元のデータセットです。出力層は 1 GB だけを範囲指定で取り寄せます。どれも sha256 を確かめます。unsloth の今の main は 2026-12-07 に MTP が差し替わっていて、ここで使う物と違います。
 
-</details>
+### 2. 重みを作る
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+```bash
+bash um790pro/recipe/all.sh DOWNLOADS OUTPUT
+```
 
-<a id="build-from-source"></a>
+UM790 Pro では、各段を足して 45 分ほどでした (取り寄せを除く)。段ごとの命令、かかった時間、できるファイルの sha256 は [um790pro/RECIPE.md](um790pro/RECIPE.md) にあります。各段はミニ PC で 1 つずつ流して確かめましたが、`all.sh` で通しに流した事はまだありません。
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+### 3. 動かす
 
-<a id="what-you-need"></a>
+```bash
+# 1 回だけ答えさせる
+python3 um790pro/run/champion.py generate --model OUTPUT --prompt '京都を半日で回る順番を考えて'
 
-## Hardware
+# API サーバー (OpenAI 互換。既定で 127.0.0.1:8080 だけで受ける)
+export STRATA_API_KEY='自分で決めた鍵'
+python3 um790pro/run/champion.py serve --model OUTPUT
+```
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+測った時の設定 (環境変数とフラグ) は全部 `champion.py` に入っています。文脈の長さは 16,384 トークンです。長くすると、その分だけ共用のメモリを使います。
 
-<a id="using-it"></a>
+簡体字を出さないようにするには、起動の前に次を設定します。
 
-## Tools
+```bash
+export STRATA_ZH_BAN=OUTPUT/zh_ban.bin
+```
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+上の表の数は、これを設定しないで測った値です。
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+### 4. 確かめる
 
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
+```bash
+bash um790pro/check/unit.sh OUTPUT/head.bin OUTPUT/zh_ban.bin
+python3 um790pro/check/evaluate.py --model OUTPUT all
+```
 
-## Help
+GPU の試験 5 つ、3,120 か所の KL (0.0480 以下で合格)、下書きありとなしの出力の一致、UD-Q4_K_XL との速さの比べを流します。
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
+## Attribution
 
-## Sponsors of Strata
+- 土台のエンジン: [Strata](https://github.com/Niko1221/Strata) (Niko1221 and the Strata contributors、MIT)
+- モデル: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen、Apache 2.0)。GGUF のファイルは [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+- 較正の文章: [yasutoshi-lab/qwen3.8-flash-next-self-distillation](https://huggingface.co/datasets/yasutoshi-lab/qwen3.8-flash-next-self-distillation) (質問は Apache 2.0 のデータセット、答えは Qwen Community License 1.0)。文章そのものはこのリポジトリに入れていません
+- 較正の文章を整える会話の型: Unsloth の Qwen3.8-Flash-Next の GGUF に入っていた物 (Qwen Community License 1.0、[um790pro/recipe/calibration/](um790pro/recipe/calibration/))
+- 下書きの語彙: 公開の文章でトークンの数を数えて作った物 ([出どころと許諾](um790pro/recipe/draft_vocab/SOURCES.md))
+- 詰め方: GPTQ ([arXiv:2210.17323](https://arxiv.org/abs/2210.17323))
 
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
+## ライセンス
 
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+MIT です ([LICENSE](LICENSE))。本家の Strata の著作権表示を含みます。モデルの重みはこのリポジトリに入っていません。作った重みを使う時は、Qwen4-35B-A3B (Apache 2.0) と、上に挙げた各データの許諾に従ってください。

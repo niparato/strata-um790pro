@@ -393,7 +393,8 @@ static std::vector<int> kld_selected_rows(int n_tok, int tail, int stride) {
 // Teacher-forced KLD/PPL/Top-1 evaluation against a binary reference file:
 // Header: int32 n_tokens, int32 vocab_unpadded, int32 tokens[n_tokens], float ref_logits[n_tokens * vocab_unpadded]
 // (row-selected form: int32 -n_tokens, int32 vocab, int32 tail, int32 stride, int32 tokens[n_tokens], float ref_logits[n_rows * vocab])
-static int cmd_kld_eval(const std::string& model_path, const std::string& ref_path, const BackendOpts& bopts, bool force_cpu) {
+static int kld_eval_one(InkBackend* backend, const InkModelFile& mf, const std::string& ref_path) {
+    std::string err;
     FILE* f = std::fopen(ref_path.c_str(), "rb");
     if (!f) { fprintf(stderr, "kld-eval: cannot open %s\n", ref_path.c_str()); return 1; }
     int32_t n_tok = 0, V_ref = 0;
@@ -424,14 +425,6 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
     }
     std::fclose(f);
 
-    InkModelFile mf;
-    std::string err;
-    if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
-    auto backend = make_default_backend(force_cpu, &bopts);
-    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) {
-        fprintf(stderr, "init: %s\n", err.c_str());
-        return 1;
-    }
     const int V = mf.m.c.vocab_unpadded;
     if (V != V_ref) { fprintf(stderr, "vocab mismatch %d vs %d\n", V, V_ref); return 1; }
 
@@ -506,6 +499,25 @@ static int cmd_kld_eval(const std::string& model_path, const std::string& ref_pa
     const int n_eval = sel ? n_scored : n_tok - 1;
     printf("[kld-eval] n=%d | Mean KLD=%.6f | Top-1=%.2f%% | PPL=%.3f | refPPL=%.3f | dNLL=%+.5f\n",
            n_eval, kld_sum / n_eval, 100.0 * top1_ok / n_eval, std::exp(nll_sum / n_eval), std::exp(ref_nll_sum / n_eval), (nll_sum - ref_nll_sum) / n_eval);
+    return 0;
+}
+
+// --kld-eval takes one reference file or several, separated by commas: the model is loaded once, every file starts with an empty slot.
+static int cmd_kld_eval(const std::string& model_path, const std::string& ref_paths, const BackendOpts& bopts, bool force_cpu) {
+    InkModelFile mf;
+    std::string err;
+    if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
+    auto backend = make_default_backend(force_cpu, &bopts);
+    if (!backend->init(mf, bopts, err) || !backend->alloc_slot(0, bopts.max_ctx, bopts.kv_dtype, err)) {
+        fprintf(stderr, "init: %s\n", err.c_str());
+        return 1;
+    }
+    for (size_t at = 0; at <= ref_paths.size();) {
+        const size_t end = std::min(ref_paths.find(',', at), ref_paths.size());
+        if (at > 0) backend->reset_slot(0);
+        if (const int rc = kld_eval_one(backend.get(), mf, ref_paths.substr(at, end - at))) return rc;
+        at = end + 1;
+    }
     return 0;
 }
 

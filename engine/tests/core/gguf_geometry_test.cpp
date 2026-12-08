@@ -8,6 +8,7 @@
 //
 // `gguf_geometry_test --real SHARD1`: the geometry a real model's metadata shard declares, and the verdict.
 #include "gguf_fixture.hpp"
+#include "strata/core/family_layout.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -184,6 +185,47 @@ int main(int argc, char** argv) {
             check(has(m.read_err, "missing") && has(m.read_err, key) && m.guard == m.read_err,
                   std::string("a file without ") + key + " is refused, naming it");
         }
+    }
+    {
+        auto kv = full_keys();
+        const fixture::Kv total = fixture::u32(p + "block_count", 49);
+        const fixture::Kv mtp = fixture::u32(p + "nextn_predict_layers", 1);
+        auto rs = ratios(48, 4, 4);
+        rs.push_back(4);
+        const fixture::Kv all = fixture::u32s(p + "attention.compress_ratios", rs);
+        kv = with(with(with(kv, total.key, &total), mtp.key, &mtp), all.key, &all);
+        const Result r = run(d.path, kv);
+        check(r.read_err.empty() && r.g.n_layers == 48, "the final MTP block is excluded from the checked trunk");
+        rs[2] = 4;
+        const fixture::Kv bad = fixture::u32s(p + "attention.compress_ratios", rs);
+        check(has(run(d.path, with(kv, bad.key, &bad)).read_err, "compress_ratios[2]"),
+              "a bad trunk ratio is still refused with an MTP block");
+        const fixture::Kv too_many = fixture::u32(p + "nextn_predict_layers", 49);
+        check(has(run(d.path, with(kv, too_many.key, &too_many)).read_err, "nextn_predict_layers"),
+              "an MTP count consuming the trunk is refused");
+        const fs::path family_path = d.path / "family.gguf";
+        fixture::write(family_path, kv, {});
+        strata::GgufFile family_file(family_path.string());
+        ModelGeometry family_g;
+        int64_t top_k = 0;
+        std::string err;
+        check(strata::core::geometry_from_gguf(family_file, family_g, top_k, err) && family_g.n_layers == 48,
+              "family geometry accepts a 48+1 trunk");
+        for (const auto& invalid : {fixture::f32(mtp.key, 1.0f), fixture::f64(mtp.key, 1.0),
+                                     fixture::boolean(mtp.key, true), fixture::str(mtp.key, "1"),
+                                     fixture::i32(mtp.key, uint32_t(-1)), too_many}) {
+            fixture::write(family_path, with(kv, invalid.key, &invalid), {});
+            strata::GgufFile bad_file(family_path.string());
+            check(!strata::core::geometry_from_gguf(bad_file, family_g, top_k, err) && has(err, "nextn_predict_layers"),
+                  "family geometry rejects malformed MTP metadata type " + std::to_string(invalid.type));
+        }
+        const fixture::Kv q4_total = fixture::u32(p + "block_count", 41);
+        auto q4_ratios = ratios(40, 4, 4);
+        q4_ratios.push_back(4);
+        const fixture::Kv q4_all = fixture::u32s(p + "attention.compress_ratios", q4_ratios);
+        const Result q4 = run(d.path, with(with(kv, q4_total.key, &q4_total), q4_all.key, &q4_all));
+        check(q4.read_err.empty() && q4.g.n_layers == 40 && q4.g.n_qsa_layers() == 10,
+              "40+1 block metadata reads as a 40-layer trunk");
     }
     {
         // GSQ-RCO Coder: fewer experts, read from the file and run by the same kernels

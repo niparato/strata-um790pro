@@ -9,6 +9,7 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +24,8 @@
 
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc;
+constexpr int D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr;
 
 uint16_t to_bf16(float f) {
     uint32_t u;

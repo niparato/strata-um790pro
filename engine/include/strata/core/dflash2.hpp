@@ -16,6 +16,9 @@
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
 #pragma once
 #include <cstdlib>
+#if defined(STRATA_780M)
+#include "strata/kernels/zh_ban.hpp"
+#endif
 
 #include "strata/core/session.hpp"
 
@@ -165,6 +168,9 @@ public:
     int64_t rounds = 0;
 
 private:
+#if defined(STRATA_780M)
+    strata::kernels::ZhContext zh_;
+#endif
     struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
@@ -192,6 +198,7 @@ private:
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
+    std::shared_ptr<struct Df2Trellis> trellis_;   ///< STRATA_780M_DRAFTER: the matrices in our own format (dflash2.cpp)
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;

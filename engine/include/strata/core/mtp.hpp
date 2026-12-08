@@ -24,6 +24,9 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/sampler.hpp"
+#if defined(STRATA_780M)
+#include "strata/kernels/zh_ban.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -263,6 +266,9 @@ public:
     }
 
 private:
+#if defined(STRATA_780M)
+    strata::kernels::ZhContext zh_;
+#endif
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// False (with `err`) while the experts are lent to a prompt: the prompt path's ring is pointed at their bytes
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry

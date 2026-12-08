@@ -18,7 +18,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
   # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
   # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
-  target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+  # pinned.cu and remote_experts.cpp read the CPU expert layout (strata::kernels::cpu::expert_layout); upstream PR #6930
+  target_link_libraries(strata_core PUBLIC strata_plan strata_warnings $<TARGET_NAME_IF_EXISTS:strata_kernels_cpu> ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
 
   add_executable(strata-device src/core/device_main.cpp)
   target_link_libraries(strata-device PRIVATE strata_core)
@@ -89,6 +90,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
+                          src/kernels/cuda/loop_adapter.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fused_gdn.cu
@@ -111,6 +113,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
       src/kernels/hip/hip_unsloth_dp4a.cu)
+    if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1103")   # the 780M fork's kernels: written with this chip's instructions
+      target_sources(strata_kernels PRIVATE src/kernels/780m/dense56.cu src/kernels/780m/gdn.cu src/kernels/780m/experts.cu src/kernels/780m/hc.cu src/kernels/780m/head.cu src/kernels/780m/zh_ban.cu src/kernels/780m/mixer.cu src/kernels/780m/hc_trellis.cu src/kernels/780m/moe.cu src/kernels/780m/moe_front.cu src/kernels/780m/hc_moe_front.cu src/kernels/780m/trellis.cu src/kernels/780m/experts_trellis.cu src/kernels/780m/ple_mapped.cu)
+      set_source_files_properties(src/kernels/780m/gdn.cu PROPERTIES COMPILE_OPTIONS "-Xarch_device;-mno-wavefrontsize64")
+      set_source_files_properties(src/kernels/780m/experts.cu PROPERTIES COMPILE_OPTIONS "-mllvm;-amdgpu-enable-vopd=0")
+      target_compile_definitions(strata_kernels PUBLIC STRATA_780M=1)
+    endif()
   endif()
   if(STRATA_ISA_FLOOR STREQUAL "avx")
     if(MSVC)
@@ -596,6 +604,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_gemm_f16_io_parity PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_gemm_f16_io_parity COMMAND hip_gemm_f16_io_parity)
     list(APPEND _strata_hip_tests hip_gemm_f16_io_parity)
+    # no ctest: it needs the adapter file (tests/hip/loop_adapter_ref.py runs it and compares)
+    add_executable(hip_loop_adapter_check tests/hip/loop_adapter_check.cpp)
+    target_link_libraries(hip_loop_adapter_check PRIVATE strata_prefill strata_hip_runtime)
     add_executable(hip_q2_zero tests/hip/q2_zero.cpp)
     target_link_libraries(hip_q2_zero PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_q2_zero COMMAND hip_q2_zero)

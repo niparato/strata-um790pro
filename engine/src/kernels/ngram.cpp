@@ -9,6 +9,9 @@
 #include "strata/core/progress.hpp"
 #include "strata/platform/memory.hpp"
 
+#if defined(STRATA_780M)
+#include <hip/hip_runtime_api.h>
+#endif
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -290,6 +293,10 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
+#if defined(STRATA_780M)
+    void* registered = nullptr;
+    const uint8_t* device = nullptr;
+#endif
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
@@ -584,6 +591,11 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
+#if defined(STRATA_780M)
+    if (impl_->registered) hipHostUnregister(impl_->registered);
+    impl_->registered = nullptr;
+    impl_->device = nullptr;
+#endif
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
@@ -600,8 +612,36 @@ void PleTable::close() {
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
+#if defined(STRATA_780M)
+const uint8_t* PleTable::device_iq4nl(std::string& err) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->device) return impl_->device;
+    if (!impl_->locked || !impl_->data || impl_->fmt->id != PleFormat::IQ4_NL) {
+        err = "mapped PLE needs --ple-io ram and an IQ4_NL table";
+        return nullptr;
+    }
+    const uintptr_t start = (uintptr_t) impl_->data;
+    const uintptr_t base = start & ~(uintptr_t) 4095;
+    const size_t bytes = (size_t) ((start - base + table_bytes() + 4095) & ~(uint64_t) 4095);
+    auto e = hipHostRegister((void*) base, bytes, hipHostRegisterMapped);
+    if (e != hipSuccess) { err = std::string("PLE hipHostRegister: ") + hipGetErrorString(e); return nullptr; }
+    void* device = nullptr;
+    e = hipHostGetDevicePointer(&device, (void*) base, 0);
+    if (e != hipSuccess) {
+        hipHostUnregister((void*) base);
+        err = std::string("PLE hipHostGetDevicePointer: ") + hipGetErrorString(e);
+        return nullptr;
+    }
+    impl_->registered = (void*) base;
+    impl_->device = (const uint8_t*) device + start - base;
+    return impl_->device;
+}
+#endif
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(STRATA_780M)
+    if (impl_->registered) return false;   // Graphs retain the device pointer until the table closes.
+#endif
     if (!impl_->locked || impl_->data == nullptr) return false;
     strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
     impl_->locked = false;

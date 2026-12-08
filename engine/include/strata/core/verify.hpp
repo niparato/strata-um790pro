@@ -27,9 +27,14 @@
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#if defined(STRATA_780M)
+#include "strata/kernels/gdn_780m.hpp"
+#include "strata/kernels/zh_ban.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -41,6 +46,7 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels { struct Head780; }
 namespace strata::core {
 
 class PeerExperts;
@@ -470,8 +476,27 @@ public:
     std::string profile_by_t_report();
     /// STRATA_ROUTE_STATS=1: per window size, the routed experts per layer: distinct, and new per row (not in the rows before it). Resets.
     std::string route_stats_report();
+#if defined(STRATA_780M)
+    /// Fixed 32-token GDN lazy-state merge cadence: cap T so no window straddles p=32 (bitwise T-invariance with T=1).
+    int gdn_window_cap() const { return gdn_lazy_ && gdn_pending_ > 0 && gdn_pending_ < 32 ? 32 - gdn_pending_ : 0; }
+#else
+    int gdn_window_cap() const { return 0; }
+#endif
 
 private:
+#if defined(STRATA_780M)
+    strata::kernels::ZhContext zh_;
+#endif
+#if defined(STRATA_780M)
+    unsigned* sync780_ = nullptr;                 // caller-owned mixer and MoE counters, in arena_
+    void* head780_scratch_ = nullptr;             // caller-owned best/list/counters, in arena_
+    bool gdn_lazy_chosen_ = false, gdn_lazy_ = false;
+    int gdn_pending_ = 0, gdn_bank_ = 0, gdn_merge_ = 0;
+    float* gdn_pairs_ = nullptr;
+    strata::kernels::Gdn780mControl *gdn_ctl_host_ = nullptr, *gdn_ctl_dev_ = nullptr;
+    bool init_gdn_lazy(std::string& err);
+    strata::kernels::Gdn780mBank gdn_pair_bank(int64_t slot, int bank) const;
+#endif
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
@@ -620,6 +645,9 @@ private:
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
+    const strata::kernels::Head780* head780_ = nullptr;   ///< STRATA_780M_HEAD
+    float head780_margin_ = 8.0f;                ///< STRATA_780M_HEAD_MARGIN: how far below the best coarse logit a token still gets its exact one
+    unsigned* exp_cnt_ = nullptr;                ///< 780M: the counters of experts_trellis_fused_780m
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     int handoff_rows_ = 0;               ///< set_handoff_rows (0: kVerifyNarrowT)
     const float* hand_in_ = nullptr;
@@ -712,6 +740,10 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
+#if defined(STRATA_780M)
+    const uint8_t* ple_mapped_ = nullptr;
+#endif
+    bool stage_ple(const uint32_t* rows, size_t count, std::string& err);
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     // STRATA_TAP_FILE (off by default; nothing is allocated or captured without it): the DFlash2 experiment's hook.
     // After each layer in STRATA_TAP_LAYERS (default 5,15,25,35,45) the window copies the layer's completed output
@@ -764,7 +796,7 @@ private:
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
@@ -788,6 +820,8 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    std::vector<strata::kernels::LoopStep> sched_;                // the window's layer runs: every layer once, the core again with --loop-adapter
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *ab_ = nullptr;   // --loop-adapter: the core's input, a pass's output, alpha | beta before their gates
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

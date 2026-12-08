@@ -20,6 +20,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/dense56_780m.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -252,6 +253,7 @@ MtpDrafter::~MtpDrafter() {
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
     if (owns_draft_head_ && dhead_) {
+        strata::kernels::dense56_unpack(dhead_);
         strata::kernels::native_q6_k_unpack(dhead_);
         strata::kernels::native_q8_0_sm60_release(dhead_);
         cudaFree(dhead_);
@@ -918,6 +920,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
+#if defined(STRATA_780M)
+    zh_.init(1);
+#endif
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
     if (head_logits_ == nullptr &&
         cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
@@ -988,7 +993,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             dhead_type_ = head->type();
             dhead_plain_ = !q4_head_;
             if (q4_head_ && !make_q4_head(err)) return false;
-            if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+            if (strata::kernels::dense56_pack(dhead_type_, dhead_, (int) g_->n_embd, (int) n_dvocab_)) {
+                vram_ += (uint64_t) (n_dvocab_ * row_bytes);
+                std::fprintf(stderr, "strata mtp: STRATA_780M_DENSE56=1 packed the draft head\n");
+            } else if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
                                                   "MTP draft head");
@@ -1518,6 +1526,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         g_mp.stamp(14, cs);
+#if defined(STRATA_780M)
+        zh_.chain(tok_, step_row == 2 * max_t_ - 1, cs);
+        zh_.apply(head_logits_, T, (int)nv, sub ? dvocab_ : nullptr, cs, true);
+#endif
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
@@ -1907,6 +1919,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_tok_[t] = tokens[t];
         put(t, p + t);
     }
+#if defined(STRATA_780M)
+    strata::kernels::zh_note(tokens, a + 1, p + 1);
+    zh_.stage_prefix(strata::kernels::zh_prefix(p + a + 2));
+#endif
     put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
     for (int j = 1; j < max_steps; ++j)
         put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
@@ -2134,6 +2150,10 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         h_tok_[t] = tokens[t];
         put(t, p + t);
     }
+#if defined(STRATA_780M)
+    strata::kernels::zh_note(tokens, a + 1, p + 1);
+    zh_.stage_prefix(strata::kernels::zh_prefix(p + a + 2));
+#endif
     put(2 * max_t_ - 1, p + a);                                      // output 0's cell
     // every step's cell, staged at once: the ones launched now and the ones chain_extend may add
     for (int j = 1; j < max_t_ - 1; ++j) put(max_t_ + j - 1, p + a + j);
